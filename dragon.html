@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>龍分形 - 立體摺疊藝術版</title>
+    <style>
+        body { margin: 0; background-color: #000; overflow: hidden; cursor: pointer; }
+        canvas { display: block; }
+        #info {
+            position: absolute; bottom: 20px; width: 100%;
+            color: #ffffff; font-family: monospace; text-align: center;
+            opacity: 0.2; pointer-events: none;
+            letter-spacing: 3px; font-size: 12px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="info">> 3D VOLUMETRIC GROWTH / 7s CYCLE <</div>
+
+<script>
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    document.body.appendChild(canvas);
+
+    let w, h, lastTime, deltaTime, animationID;
+    let line = [];
+    let stars = []; 
+    let iterations = 16; 
+    let iterationCount = 0; // 用於追蹤當前是第幾次生長
+    const easeFactor = 0.02; 
+
+    let isStarted = false;
+    let growthTimer = 0;
+    const GROWTH_INTERVAL = 7000; 
+
+    let angleY = 0;
+    let angleX = 0;
+
+    class P {
+        constructor(x, y, z = 0) {
+            this.x = x; this.y = y; this.z = z;
+        }
+    }
+
+    class Star {
+        constructor() {
+            let r = 800 + Math.random() * 1200;
+            let theta = Math.random() * Math.PI * 2;
+            let phi = Math.random() * Math.PI;
+            this.pos = new P(
+                Math.sin(phi) * Math.cos(theta) * r,
+                Math.sin(phi) * Math.sin(theta) * r,
+                Math.cos(phi) * r
+            );
+            this.size = 0.4 + Math.random() * 1.0;
+            this.blinkSpeed = 0.005 + Math.random() * 0.01;
+            this.baseOpacity = 0.2 + Math.random() * 0.6;
+        }
+        draw(p) {
+            let flicker = Math.abs(Math.sin(performance.now() * this.blinkSpeed));
+            ctx.fillStyle = `rgba(255, 255, 255, ${this.baseOpacity * flicker * p.scale})`;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, this.size * p.scale, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+
+    class lineNode {
+        constructor(startPos, endPos) {
+            this.start = new P(startPos.x, startPos.y, startPos.z);
+            this.end = new P(endPos.x, endPos.y, endPos.z);
+            this.current = new P(startPos.x, startPos.y, startPos.z);
+        }
+        update() {
+            this.current.x += (this.end.x - this.current.x) * easeFactor;
+            this.current.y += (this.end.y - this.current.y) * easeFactor;
+            this.current.z += (this.end.z - this.current.z) * easeFactor;
+        }
+    }
+
+    function project(p, isStar = false) {
+        let x = isStar ? p.x : p.x - w/2;
+        let y = isStar ? p.y : p.y - h/2;
+        let z = p.z;
+
+        let x_y = x * Math.cos(angleY) - z * Math.sin(angleY);
+        let z_y = x * Math.sin(angleY) + z * Math.cos(angleY);
+
+        let y_x = y * Math.cos(angleX) - z_y * Math.sin(angleX);
+        let z_x = y * Math.sin(angleX) + z_y * Math.cos(angleX);
+
+        let focalLength = 900; 
+        let perspective = focalLength / (focalLength + z_x);
+        
+        return {
+            x: x_y * perspective + w/2,
+            y: y_x * perspective + h/2,
+            scale: perspective,
+            depth: z_x // 用於計算線條亮度
+        };
+    }
+
+    async function startEverything() {
+        if (isStarted) return;
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        try {
+            const response = await fetch('./music.mp3');
+            const arrayBuffer = await response.arrayBuffer();
+            const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+            const source = audioCtx.createBufferSource();
+            source.buffer = audioBuffer;
+            source.connect(audioCtx.destination);
+            source.loop = true;
+            source.start(0);
+        } catch (e) { console.warn("Background music inactive."); }
+        isStarted = true;
+        document.getElementById('info').style.display = 'none';
+    }
+
+    function init() {
+        w = canvas.width = window.innerWidth;
+        h = canvas.height = window.innerHeight;
+        stars = [];
+        for(let i=0; i<800; i++) stars.push(new Star());
+        line = [];
+        const p1 = new P(w * 0.42, h * 0.5, 0);
+        const p2 = new P(w * 0.58, h * 0.5, 0);
+        line.push(new lineNode(p1, p2));
+        lastTime = performance.now();
+        if (animationID) cancelAnimationFrame(animationID);
+        loop(lastTime);
+    }
+
+    function splitLine() {
+        if (iterations <= 0) return;
+        iterationCount++;
+        let nextLine = [];
+        for (let i = 0; i < line.length; i++) {
+            let pStart = (i === 0) ? line[i].start : line[i-1].end;
+            let pEnd = line[i].end;
+            
+            let vx = (pEnd.x - pStart.x) / 2;
+            let vy = (pEnd.y - pStart.y) / 2;
+            let vz = (pEnd.z - pStart.z) / 2;
+
+            let midX = pStart.x + vx;
+            let midY = pStart.y + vy;
+            let midZ = pStart.z + vz;
+
+            // --- 新增：Z 軸摺疊邏輯 ---
+            // 讓線條在生長時，不只往左/右轉，還會往 前/後 (Z軸) 突起
+            let zOffset = Math.sqrt(vx*vx + vy*vy) * 0.8; 
+            if (i % 2 !== 0) zOffset *= -1;
+
+            let elbow;
+            if (i % 2 === 0) {
+                elbow = new P(midX + vy, midY - vx, midZ + zOffset);
+            } else {
+                elbow = new P(midX - vy, midY + vx, midZ + zOffset);
+            }
+            
+            nextLine.push(new lineNode(pStart, elbow), new lineNode(elbow, pEnd));
+        }
+        line = nextLine;
+        iterations--;
+    }
+
+    function loop(timestamp) {
+        deltaTime = timestamp - lastTime;
+        lastTime = timestamp;
+
+        if (isStarted) {
+            growthTimer += deltaTime;
+            if (growthTimer >= GROWTH_INTERVAL) {
+                splitLine();
+                growthTimer = 0;
+            }
+            angleY += 0.0018; 
+            angleX = Math.sin(timestamp * 0.0003) * 0.3;
+        }
+
+        line.forEach(node => node.update());
+
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, w, h);
+        
+        stars.forEach(star => {
+            let p = project(star.pos, true);
+            if (p.scale > 0) star.draw(p);
+        });
+
+        if (line.length > 0) {
+            ctx.beginPath();
+            let pInit = project(line[0].current);
+            ctx.moveTo(pInit.x, pInit.y);
+
+            for (let i = 0; i < line.length; i++) {
+                let p = project(line[i].current);
+                // 深度顏色：越遠越暗 (150-255之間的灰階)
+                let brightness = Math.max(100, Math.min(255, 255 - p.depth * 0.15));
+                ctx.strokeStyle = `rgb(${brightness}, ${brightness}, ${brightness})`;
+                ctx.lineWidth = 0.2 + p.scale * 0.8;
+                ctx.lineTo(p.x, p.y);
+                
+                // 為了每段顏色不同，我們每段都畫一次
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(p.x, p.y);
+            }
+        }
+
+        animationID = requestAnimationFrame(loop);
+    }
+
+    window.addEventListener('click', startEverything);
+    window.addEventListener('resize', init);
+    init();
+</script>
+</body>
+</html>
